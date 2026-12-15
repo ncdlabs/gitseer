@@ -1,0 +1,81 @@
+name: Publish Helm charts (OCI)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/helm/gitseer/**'
+      - '.gitea/workflows/publish-helm-charts.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish-helm-charts:
+    name: Package and push Helm charts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@v4
+
+      - name: Setup Helm
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if command -v helm >/dev/null 2>&1; then
+            helm version --short
+            exit 0
+          fi
+          ver="v3.18.4"
+          url="https://github.com/helm/helm/releases/download/${ver}/helm-${ver}-linux-amd64.tar.gz"
+          ok=false
+          for i in 1 2 3; do
+            if curl -fsSL --connect-timeout 10 --max-time 90 "$url" -o /tmp/helm.tar.gz; then
+              ok=true
+              break
+            fi
+            echo "helm download attempt $i failed, retrying..."
+            sleep $((i * 5))
+          done
+          if [ "$ok" != "true" ]; then
+            echo "Helm download failed" >&2
+            exit 1
+          fi
+          tar -xzf /tmp/helm.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm version --short
+
+      - name: Login to Gitea Helm OCI registry
+        env:
+          HELM_REGISTRY: git.ncdlabs.com
+          HELM_USER: ${{ secrets.REGISTRY_USERNAME }}
+          HELM_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HELM_USER:-}" ] || [ -z "${HELM_TOKEN:-}" ]; then
+            echo "REGISTRY_USERNAME / REGISTRY_TOKEN secrets are required to publish Helm charts." >&2
+            exit 1
+          fi
+          echo "$HELM_TOKEN" | helm registry login "$HELM_REGISTRY" -u "$HELM_USER" --password-stdin
+
+      - name: Package and push charts
+        env:
+          HELM_REGISTRY: git.ncdlabs.com
+          HELM_OWNER: ncdlabs
+        run: |
+          set -euo pipefail
+          charts=("deploy/helm/gitseer")
+          mkdir -p /tmp/helm-packages
+          for chart in "${charts[@]}"; do
+            echo "==> Processing $chart"
+            if [ -f "$chart/Chart.lock" ] || grep -q '^dependencies:' "$chart/Chart.yaml" 2>/dev/null; then
+              helm dependency build "$chart" || helm dependency update "$chart"
+            fi
+            helm lint "$chart"
+            pkg=$(helm package "$chart" --destination /tmp/helm-packages | awk '{print $NF}')
+            echo "Pushing $pkg to oci://$HELM_REGISTRY/$HELM_OWNER"
+            helm push "$pkg" "oci://$HELM_REGISTRY/$HELM_OWNER"
+          done
